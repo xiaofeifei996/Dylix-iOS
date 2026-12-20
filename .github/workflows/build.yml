@@ -18,7 +18,7 @@ jobs:
   build:
     name: Build Dylix (iOS Release, unsigned)
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       PROJECT: Dylix.xcodeproj
       SCHEME: Dylix
@@ -35,6 +35,44 @@ jobs:
           xcode-select -p
           xcodebuild -version
           xcodebuild -showsdks
+
+      # ---- MAC-GENERATED.md prerequisites that are gitignored and must be rebuilt ----
+
+      - name: "1/5 iSH headers (build/ish/include)"
+        run: python3 scripts/build_ish.py --headers-only
+
+      - name: "2/5 iSH static libraries (device)"
+        run: |
+          brew install meson ninja llvm
+          echo "DYLIX_LLD=$(brew --prefix llvm)/bin/ld.lld" >> "$GITHUB_ENV"
+          python3 scripts/build_ish.py --platform device
+          ls -la build/ish/device
+
+      - name: "3/5 REipa classdump static library (device)"
+        run: |
+          rustup target add aarch64-apple-ios
+          python3 scripts/build_classdump.py --platform device
+          ls -la build/classdump-device
+
+      - name: "4/5 libgit2 static library (device)"
+        run: |
+          python3 scripts/build_git.py --platform device
+          ls -la build/git-device
+
+      - name: "5/5 embedded iOS SDK bundle (build/sdk-bundle)"
+        run: |
+          if [ ! -f DylixResources/SDK/SDKSettings.plist ]; then
+            echo "DylixResources/SDK is not in the repo (gitignored). Falling back to theos iPhoneOS16.5.sdk..."
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
+            git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
+            mkdir -p DylixResources/SDK
+            cp -R "$RUNNER_TEMP/theos-sdks/iPhoneOS16.5.sdk/." DylixResources/SDK/
+            /usr/libexec/PlistBuddy -c "Set :Version 16.4" DylixResources/SDK/SDKSettings.plist
+          fi
+          bash scripts/mac/08-sdk.sh
+          ls -la build/sdk-bundle
+
+      # ---- Xcode build ----
 
       - name: Resolve Swift Package dependencies
         run: |
