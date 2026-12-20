@@ -43,8 +43,9 @@ jobs:
 
       - name: "2/5 iSH static libraries (device)"
         run: |
-          brew install meson ninja llvm
-          echo "DYLIX_LLD=$(brew --prefix llvm)/bin/ld.lld" >> "$GITHUB_ENV"
+          # Homebrew's llvm formula no longer ships lld (it moved to its own formula).
+          brew install meson ninja lld
+          echo "DYLIX_LLD=$(brew --prefix lld)/bin/ld.lld" >> "$GITHUB_ENV"
           python3 scripts/build_ish.py --platform device
           ls -la build/ish/device
 
