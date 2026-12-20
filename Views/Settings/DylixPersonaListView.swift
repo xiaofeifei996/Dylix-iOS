@@ -114,9 +114,11 @@ struct DylixPersonaListView: View {
                         // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
                         // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
                         let recommended = false
+                        let onSelect: () -> Void = { select(persona, selected: selected) }
+                        let onEdit: () -> Void = { editingPersona = persona }
                         DylixPersonaRowCard(persona: persona, selected: selected, active: active, recommended: recommended,
-                                            onSelect: { select(persona, selected: selected) },
-                                            onEdit: { editingPersona = persona })
+                                            onSelect: onSelect,
+                                            onEdit: onEdit)
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
