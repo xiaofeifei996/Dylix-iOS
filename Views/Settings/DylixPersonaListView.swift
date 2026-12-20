@@ -59,6 +59,11 @@ struct DylixPersonaListView: View {
 
     private var effective: DylixPersona? { store.effective(forModel: nil) }
 
+    private func isActive(_ persona: DylixPersona) -> Bool {
+        guard store.enabled, let current = effective else { return false }
+        return current.id == persona.id
+    }
+
     private var statusText: String {
         if !store.enabled { return "已关闭，使用默认开发提示" }
         if store.matchingMode == "auto" {
@@ -105,7 +110,7 @@ struct DylixPersonaListView: View {
                 } else {
                     ForEach(filtered) { persona in
                         let selected = store.matchingMode != "auto" && store.activeID == persona.id
-                        let active = store.enabled && effective?.id == persona.id
+                        let active = isActive(persona)
                         // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
                         // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
                         let recommended = false

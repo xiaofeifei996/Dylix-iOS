@@ -430,7 +430,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
                 NSLocalizedDescriptionKey: "此二进制尚未附加到当前会话",
             ])
         }
-        let result = try await Task.detached(priority: .userInitiated) {
+        let result = try await Task.detached(priority: .userInitiated) { () -> [AnyHashable: Any]? in
             try dylixCResult { TFAIBinaryExecute(binary, arguments, $0) }
         }.value
         return try jsonString(of: result)
@@ -450,7 +450,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
                 ])
             }
             let progress = Progress(totalUnitCount: 100)
-            let result = try await Task.detached(priority: .userInitiated) {
+            let result = try await Task.detached(priority: .userInitiated) { () -> [AnyHashable: Any]? in
                 // TFAIClassDumpExecute(inputID, cancel, progress, &error)
                 // 是 C 函数：NSError ** 保留显式出参，不导入为 throws；
                 // progress block 为 (Double, String?)。
@@ -468,7 +468,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
                 NSLocalizedDescriptionKey: "此头文件目录尚未由用户附加到当前会话",
             ])
         }
-        let result = try await Task.detached(priority: .userInitiated) {
+        let result = try await Task.detached(priority: .userInitiated) { () -> [AnyHashable: Any]? in
             try dylixCResult { TFAIClassDumpRead(job, arguments, $0) }
         }.value
         return try jsonString(of: result)
@@ -568,7 +568,7 @@ final class DylixObjCToolBackend: DylixToolBackend {
     func executeAttachment(arguments: [String: Any]) async throws -> String {
         let references = TFAIToolValidReferences(
             attachmentReferencesProvider?() ?? [:])
-        let result = try await Task.detached(priority: .userInitiated) {
+        let result = try await Task.detached(priority: .userInitiated) { () -> [AnyHashable: Any]? in
             try dylixCResult { TFAIReadAttachmentReferences(references ?? [:], arguments, $0) }
         }.value
         return try jsonString(of: result)
