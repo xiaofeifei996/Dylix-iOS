@@ -64,6 +64,10 @@ struct DylixPersonaListView: View {
         return current.id == persona.id
     }
 
+    private func isSelected(_ persona: DylixPersona) -> Bool {
+        store.matchingMode != "auto" && store.activeID == persona.id
+    }
+
     private var statusText: String {
         if !store.enabled { return "已关闭，使用默认开发提示" }
         if store.matchingMode == "auto" {
@@ -109,7 +113,7 @@ struct DylixPersonaListView: View {
                     .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
                 } else {
                     ForEach(filtered) { persona in
-                        let selected = store.matchingMode != "auto" && store.activeID == persona.id
+                        let selected = isSelected(persona)
                         let active = isActive(persona)
                         // 推荐需要当前全局模型；本列表页没有模型上下文，因此不标记
                         // 推荐项（原版在 cellForRow 里用 connection[@"model"] 计算）。
