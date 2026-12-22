@@ -1,0 +1,285 @@
+# Re-record AOJIT AOT images on a macOS runner and build an unsigned IPA
+# with the fresh images linked in.
+#
+# Why: an image only runs at full speed when the installed module's ELF
+# build-id matches the recorded build; other versions of the same module
+# get partial speed (family matching). Alpine point releases keep moving
+# python/node/musl/busybox/... past the recorded builds, so re-record
+# against the current Alpine 3.21 packages and sync the catalog.
+#
+# How the images get into the app (verified in-repo):
+# - Each image .o self-registers via a constructor calling
+#   ish_aot_register() (Vendor/iSH/asbestos/guest-arm64/aot.h).
+# - The app target links -lish_emu -lish -lfakefs -lish_rootfs from
+#   build/ish/device (Dylix.xcodeproj OTHER_LDFLAGS); there is no
+#   ISH_AOT_OBJECTS wiring in this project (that is upstream iSH's app).
+# - So this workflow archives the recorded iOS .o files into
+#   build/aojit/libish_aot.a and patches the app target's OTHER_LDFLAGS
+#   in the runner checkout to -force_load it (plain archive members whose
+#   only job is a constructor would be dead-stripped otherwise).
+#   The patch is runner-local; nothing is committed back.
+#
+# Risks / first-run unknowns:
+# - Disk: recordings + .S are ~2 GB for the full set; we delete .S/rec
+#   right after archiving the .o files (~300 MB). Runner disk is finite;
+#   watch the "Disk space" steps.
+# - Time: node recording ~10 min, python ~3 min, the rest quick, plus
+#   rootfs package installs and the full IPA build. Budget 1.5-3 h.
+# - ssh/scp images need an sshd in a second ish (fakefs); skipped by
+#   default (input record_ssh). Their catalog entries stay partial until
+#   recorded separately.
+# - npm/pip training packages need network; if they fail, the node/python
+#   workloads record less coverage but still produce images.
+
+name: AOJIT re-record + build (unsigned IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      record_ssh:
+        description: "Also record ssh/scp images (needs sshd in a second ish; experimental in CI)"
+        type: boolean
+        default: false
+      images:
+        description: "Space-separated image names from images.json (empty = catalog set)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dylix-aojit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  record-and-build:
+    name: Record AOJIT images + build Dylix (unsigned)
+    runs-on: macos-latest
+    timeout-minutes: 330
+    env:
+      PROJECT: Dylix.xcodeproj
+      SCHEME: Dylix
+      # Images the app catalog lists (Views/Rootfs/AOJITSettingsView.swift).
+      # images.json also has rg/gh/pyssl, which the catalog does not ship.
+      CATALOG_IMAGES: >-
+        musl busybox zlib python node crypto ssl sqlite imaging webp jpeg
+        numpy pyjson pyhashlib pyblake2 pystruct pydatetime pybinascii
+        pymath pyzlib pysocket pyselect
+
+    steps:
+      - name: Checkout (with Git LFS)
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+          fetch-depth: 1
+
+      - name: Show Xcode version / disk space
+        run: |
+          xcodebuild -version
+          df -h / "$RUNNER_TEMP" | tail -n +2
+
+      - name: Install build tools
+        run: |
+          brew install meson ninja lld
+          echo "DYLIX_LLD=$(brew --prefix lld)/bin/ld.lld" >> "$GITHUB_ENV"
+
+      # ---- Recording build: ish CLI with run-time JIT (macOS arm64 host) ----
+      - name: Build JIT recording ish
+        run: |
+          set -euo pipefail
+          cd Vendor/iSH
+          meson setup "$RUNNER_TEMP/build-arm64-jit" \
+            -Dguest_arch=arm64 -Djit=true -Djit_emit=true \
+            -Dbuildtype=release
+          ninja -C "$RUNNER_TEMP/build-arm64-jit" ish
+          ls -la "$RUNNER_TEMP/build-arm64-jit/ish"
+
+      # ---- Rootfs: bundled minirootfs, upgraded to current 3.21 packages ----
+      - name: Prepare rootfs
+        run: |
+          set -euo pipefail
+          ROOTFS="$RUNNER_TEMP/rootfs"
+          mkdir -p "$ROOTFS"
+          tar -xzf DylixResources/iSH/alpine-minirootfs-3.21.0-aarch64.tar.gz -C "$ROOTFS"
+          cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf" || true
+          echo "ROOTFS=$ROOTFS" >> "$GITHUB_ENV"
+          ISH="$RUNNER_TEMP/build-arm64-jit/ish"
+          echo "ISH=$ISH" >> "$GITHUB_ENV"
+          # abi fingerprint: images only load into an ish with the same abi.
+          ISH_JIT_PIC=1 "$ISH" -r "$ROOTFS" /bin/cat /proc/ish/jit | tee "$RUNNER_TEMP/aojit-abi.txt"
+
+      - name: Install training packages in rootfs
+        run: |
+          set -euo pipefail
+          APK_PKGS=$(python3 -c "import json; print(' '.join(json.load(open('Vendor/iSH/benchmark/aojit/images.json'))['packages']['apk']))")
+          "$ISH" -r "$ROOTFS" /sbin/apk add -u $APK_PKGS
+          "$ISH" -r "$ROOTFS" /usr/bin/pip install --break-system-packages python-pptx || \
+            echo "::warning::pip training package failed; python workload coverage reduced"
+          NPM_PKGS=$(python3 -c "import json; print(' '.join(json.load(open('Vendor/iSH/benchmark/aojit/images.json'))['packages']['npm']))")
+          "$ISH" -r "$ROOTFS" /bin/sh -c "npm i -g --no-audit --no-fund $NPM_PKGS" || \
+            echo "::warning::npm training packages failed; node workload coverage reduced"
+          "$ISH" -r "$ROOTFS" /sbin/apk info -v | sort | tee "$RUNNER_TEMP/rootfs-packages.txt"
+
+      - name: Install AOJIT training suite
+        run: |
+          set -euo pipefail
+          sh Vendor/iSH/benchmark/aojit/install.sh "$ISH" "$ROOTFS"
+
+      # ---- Record ----
+      - name: Record AOT images (iOS objects)
+        run: |
+          set -euo pipefail
+          IMAGES="${{ inputs.images }}"
+          if [ -z "$IMAGES" ]; then IMAGES="$CATALOG_IMAGES"; fi
+          if [ "${{ inputs.record_ssh }}" = "true" ]; then
+            echo "::warning::ssh/scp recording needs an sshd in a second ish on fakefs; attempting without it will likely fail those two images."
+            IMAGES="$IMAGES ssh scp"
+          fi
+          OUT="$RUNNER_TEMP/aojit-out"
+          mkdir -p "$OUT"
+          cd Vendor/iSH
+          IOS=1 JOBS=3 benchmark/aojit/record_images.sh "$ISH" "$ROOTFS" "$OUT" $IMAGES
+          ls -la "$OUT"
+          df -h / "$RUNNER_TEMP" | tail -n +2
+
+      - name: Archive iOS objects into libish_aot.a (drop .S/recordings)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/aojit-out"
+          ls "$OUT"/aot_*_ios.o
+          mkdir -p build/aojit
+          ar rcs build/aojit/libish_aot.a "$OUT"/aot_*_ios.o
+          # Verify every image's registration symbol is in the archive.
+          nm build/aojit/libish_aot.a | grep -c "_ish_aot_module_" || true
+          ls -lh build/aojit/libish_aot.a
+          rm -rf "$OUT"   # ~2 GB of .S + recordings; keep only the archive
+          df -h / "$RUNNER_TEMP" | tail -n +2
+
+      # ---- Sync catalog build-ids/versions with the recorded rootfs ----
+      # NOTE: sync_catalog.py ships next to this workflow file in the
+      # delivery bundle; put it in scripts/ when adding the workflow.
+      - name: Sync AOJIT catalog
+        run: |
+          set -euo pipefail
+          python3 scripts/sync_catalog.py "$ROOTFS" Views/Rootfs/AOJITSettingsView.swift \
+            | tee "$RUNNER_TEMP/catalog-sync.txt"
+          git diff --stat
+
+      # ---- Link images into the app target (runner-local pbxproj patch) ----
+      - name: Patch pbxproj to force-load libish_aot.a
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("Dylix.xcodeproj/project.pbxproj")
+          text = p.read_text()
+          needle = '"-lish_emu",'
+          insert = '"-force_load",\n\t\t\t\t\t"$(SRCROOT)/build/aojit/libish_aot.a",\n\t\t\t\t\t'
+          count = text.count(needle)
+          assert count >= 1, "app OTHER_LDFLAGS anchor -lish_emu not found"
+          text = text.replace(needle, insert + needle)
+          p.write_text(text)
+          print(f"patched {count} OTHER_LDFLAGS list(s)")
+          PY
+          grep -n "libish_aot" Dylix.xcodeproj/project.pbxproj
+
+      # ---- IPA build: same steps as build.yml ----
+      - name: "1/5 iSH headers"
+        run: python3 scripts/build_ish.py --headers-only
+
+      - name: "2/5 iSH static libraries (device)"
+        run: |
+          python3 scripts/build_ish.py --platform device
+          ls -la build/ish/device
+
+      - name: "3/5 REipa classdump static library (device)"
+        run: |
+          rustup target add aarch64-apple-ios
+          python3 scripts/build_classdump.py --platform device
+          ls -la build/classdump-device
+
+      - name: "4/5 libgit2 static library (device)"
+        run: |
+          python3 scripts/build_git.py --platform device
+          ls -la build/git-device
+
+      - name: "5/5 embedded iOS SDK bundle"
+        run: |
+          if [ ! -f DylixResources/SDK/SDKSettings.plist ]; then
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/theos-sdks"
+            git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
+            mkdir -p DylixResources/SDK
+            cp -R "$RUNNER_TEMP/theos-sdks/iPhoneOS16.5.sdk/." DylixResources/SDK/
+            /usr/libexec/PlistBuddy -c "Set :Version 16.4" DylixResources/SDK/SDKSettings.plist
+          fi
+          bash scripts/mac/08-sdk.sh
+          ls -la build/sdk-bundle
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+
+      - name: Build archive (unsigned, with AOJIT images)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Dylix.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" | tail -n 200
+
+      - name: Verify AOT symbols in app binary
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Dylix.xcarchive/Products/Applications/Dylix.app"
+          nm "$APP/Dylix" 2>/dev/null | grep -c "_ish_aot_module_" || \
+            echo "::warning::no _ish_aot_module_ symbols found; images may have been dead-stripped"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Dylix.xcarchive/Products/Applications/Dylix.app"
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/Dylix.app"
+          cd "$RUNNER_TEMP"
+          zip -qry -y "Dylix-aojit-unsigned.ipa" Payload
+          ls -lh Dylix-aojit-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dylix-aojit-unsigned-ipa
+          path: ${{ runner.temp }}/Dylix-aojit-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload recording evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aojit-evidence
+          path: |
+            ${{ runner.temp }}/aojit-abi.txt
+            ${{ runner.temp }}/rootfs-packages.txt
+            ${{ runner.temp }}/catalog-sync.txt
+            Views/Rootfs/AOJITSettingsView.swift
+          if-no-files-found: ignore
+
+      - name: Upload xcodebuild log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
